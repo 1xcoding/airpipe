@@ -1,7 +1,9 @@
 ﻿mod discovery;
+mod events;
 mod protocol;
 mod receiver;
 mod sender;
+mod tui;
 mod util;
 
 use anyhow::Result;
@@ -14,12 +16,12 @@ use std::time::Duration;
 #[command(
     name = "airpipe",
     version,
-    about = "Simple file transfer between PCs on the same local network",
-    long_about = "Airpipe sends files directly between PCs on the same LAN over TCP.\n\nExamples:\n  airpipe receive\n  airpipe discover\n  airpipe send ./photo.zip --to 192.168.1.42\n  airpipe send ./photo.zip --to 192.168.1.42:5050"
+    about = "Simple file transfer between PCs on the same local network (CLI + TUI)",
+    long_about = "Airpipe sends files directly between PCs on the same LAN over TCP.\n\nRun without arguments to open the TUI.\n\nExamples:\n  airpipe\n  airpipe receive\n  airpipe discover\n  airpipe send ./photo.zip --to 192.168.1.42\n  airpipe send ./photo.zip --to 192.168.1.42:5050"
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -29,15 +31,12 @@ enum Commands {
         /// TCP port to listen on
         #[arg(short, long, default_value_t = DEFAULT_PORT)]
         port: u16,
-
         /// Directory where received files are saved
         #[arg(short, long, default_value = "received")]
         output: PathBuf,
-
         /// Exit after receiving one file
         #[arg(long)]
         once: bool,
-
         /// Name shown to senders during discovery (defaults to computer name)
         #[arg(long)]
         name: Option<String>,
@@ -47,7 +46,6 @@ enum Commands {
     Send {
         /// Path to the file to send
         file: PathBuf,
-
         /// Target receiver as IP, IP:PORT, or host:port
         #[arg(short = 't', long = "to")]
         to: String,
@@ -59,6 +57,9 @@ enum Commands {
         #[arg(long, default_value_t = 3)]
         timeout: u64,
     },
+
+    /// Open interactive terminal UI (default when no command is given)
+    Tui,
 }
 
 fn main() {
@@ -70,13 +71,8 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
-        Commands::Receive {
-            port,
-            output,
-            once,
-            name,
-        } => receiver::run_receive(receiver::ReceiveOptions {
+    match cli.command.unwrap_or(Commands::Tui) {
+        Commands::Receive { port, output, once, name } => receiver::run_receive(receiver::ReceiveOptions {
             port,
             output_dir: output,
             once,
@@ -87,6 +83,7 @@ fn run() -> Result<()> {
             sender::run_send(sender::SendOptions { file, host, port })
         }
         Commands::Discover { timeout } => run_discover(timeout),
+        Commands::Tui => tui::run_tui(),
     }
 }
 

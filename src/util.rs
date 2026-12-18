@@ -24,7 +24,9 @@ pub fn read_json_line<T: serde::de::DeserializeOwned, R: Read>(reader: &mut R) -
         if buf[0] == b'\n' {
             break;
         }
-        line.push(buf[0]);
+        if buf[0] != b'\r' {
+            line.push(buf[0]);
+        }
         if line.len() > 1024 * 1024 {
             return Err(anyhow!("protocol message is too large"));
         }
@@ -50,7 +52,12 @@ pub fn sanitize_filename(name: &str) -> Result<String> {
     if base == "." || base == ".." {
         return Err(anyhow!("invalid filename: {trimmed}"));
     }
-    Ok(base.to_string())
+    // Avoid trailing dots/spaces issues on Windows.
+    let cleaned = base.trim().trim_end_matches('.').to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err(anyhow!("invalid filename: {trimmed}"));
+    }
+    Ok(cleaned)
 }
 
 pub fn peer_addr_string(stream: &TcpStream) -> String {
@@ -74,4 +81,17 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         format!("{} B", bytes)
     }
+}
+
+pub fn now_hms() -> String {
+    // Minimal dependency-free local-ish timestamp for logs (UTC is fine for this tool).
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let s = secs % 60;
+    let m = (secs / 60) % 60;
+    let h = (secs / 3600) % 24;
+    format!("{:02}:{:02}:{:02}", h, m, s)
 }

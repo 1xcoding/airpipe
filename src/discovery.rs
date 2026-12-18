@@ -8,10 +8,13 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone)]
 pub struct DiscoveredPeer {
     pub name: String,
     pub ip: String,
     pub port: u16,
+    #[allow(dead_code)]
+    pub last_seen_unix: u64,
 }
 
 pub fn start_beacon(
@@ -49,13 +52,14 @@ pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
         .context("failed to set SO_REUSEADDR for discovery socket")?;
     #[cfg(not(windows))]
     {
-        // Best-effort on Unix; not critical.
         let _ = socket.set_reuse_port(true);
     }
     let bind_addr = SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT));
-    socket
-        .bind(&bind_addr)
-        .with_context(|| format!("failed to bind UDP discovery port {DISCOVERY_PORT}. Is another airpipe discover running?"))?;
+    socket.bind(&bind_addr).with_context(|| {
+        format!(
+            "failed to bind UDP discovery port {DISCOVERY_PORT}. Is another airpipe discover running, or is the port blocked?"
+        )
+    })?;
     let socket: UdpSocket = socket.into();
     socket
         .set_read_timeout(Some(Duration::from_millis(500)))
@@ -86,16 +90,14 @@ pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
                             name: beacon.name,
                             ip,
                             port: beacon.port,
+                            last_seen_unix: unix_now(),
                         },
                     );
                 }
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                // keep listening until timeout
-            }
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => {
                 eprintln!("discovery receive error: {e}");
                 thread::sleep(Duration::from_millis(100));
@@ -104,4 +106,12 @@ pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
     }
 
     Ok(peers.into_values().collect())
+}
+
+fn unix_now() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }

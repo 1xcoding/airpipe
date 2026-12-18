@@ -1,4 +1,5 @@
-﻿use crate::protocol::{FileOffer, TransferResponse, CHUNK_SIZE};
+﻿use crate::events::TransferEvent;
+use crate::protocol::{FileOffer, TransferResponse, CHUNK_SIZE};
 use crate::util::{
     default_device_name, format_size, peer_addr_string, read_json_line, sanitize_filename,
     write_json_line,
@@ -10,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
@@ -22,6 +23,53 @@ pub struct ReceiveOptions {
 }
 
 pub fn run_receive(opts: ReceiveOptions) -> Result<()> {
+    let (tx, rx) = mpsc::channel::<TransferEvent>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+
+    // Ctrl+C handler for CLI mode.
+    let _ = ctrlc::set_handler(move || {
+        stop2.store(true, Ordering::Relaxed);
+    });
+
+    let printer = thread::spawn(move || {
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                TransferEvent::Log(s) => println!("{s}"),
+                TransferEvent::ReceiverListening { bind, name, output } => {
+                    println!("airpipe receiver");
+                    println!("  name: {name}");
+                    println!("  listening: {bind}");
+                    println!("  saving to: {output}");
+                }
+                TransferEvent::Incoming { peer, filename, size } => {
+                    println!("incoming connection from {peer}");
+                    println!("  offer: {} ({})", filename, format_size(size));
+                }
+                TransferEvent::Progress { bytes, total } => {
+                    let pct = if total == 0 { 100 } else { (bytes * 100) / total };
+                    println!("  progress: {}% ({}/{})", pct, format_size(bytes), format_size(total));
+                }
+                TransferEvent::Completed { path } => {
+                    println!("saved: {}\n", path.display());
+                }
+                TransferEvent::Error(e) => {
+                    eprintln!("error: {e}");
+                }
+            }
+        }
+    });
+
+    let result = run_receive_with_events(opts, stop, tx);
+    let _ = printer.join();
+    result
+}
+
+pub fn run_receive_with_events(
+    opts: ReceiveOptions,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<TransferEvent>,
+) -> Result<()> {
     let output_dir = opts.output_dir;
     fs::create_dir_all(&output_dir)
         .with_context(|| format!("failed to create output directory {}", output_dir.display()))?;
@@ -34,40 +82,40 @@ pub fn run_receive(opts: ReceiveOptions) -> Result<()> {
         .context("failed to configure listener")?;
 
     let name = opts.name.unwrap_or_else(default_device_name);
-    let stop = Arc::new(AtomicBool::new(false));
     let beacon_stop = stop.clone();
     let beacon_name = name.clone();
     let beacon_port = opts.port;
     let beacon_handle = crate::discovery::start_beacon(beacon_name, beacon_port, beacon_stop)?;
 
-    println!("airpipe receiver");
-    println!("  name: {name}");
-    println!("  listening: {bind_addr}");
-    println!("  saving to: {}", output_dir.display());
-    println!(
-        "  mode: {}",
-        if opts.once {
-            "single file then exit"
-        } else {
-            "keep running (Ctrl+C to stop)"
-        }
-    );
-    println!();
+    let _ = tx.send(TransferEvent::ReceiverListening {
+        bind: bind_addr.clone(),
+        name: name.clone(),
+        output: output_dir.display().to_string(),
+    });
+    let _ = tx.send(TransferEvent::Log(if opts.once {
+        "mode: single file then exit".to_string()
+    } else {
+        "mode: keep running (Ctrl+C to stop)".to_string()
+    }));
 
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let peer = peer_addr_string(&stream);
-                println!("incoming connection from {peer}");
-                match handle_incoming(stream, &output_dir) {
+                let tx2 = tx.clone();
+                let out = output_dir.clone();
+                let res = handle_incoming(stream, &out, &tx2, &peer);
+                match res {
                     Ok(saved) => {
-                        println!("saved: {}\n", saved.display());
+                        let _ = tx.send(TransferEvent::Completed { path: saved });
                         if opts.once {
                             break;
                         }
                     }
                     Err(e) => {
-                        eprintln!("transfer failed from {peer}: {e:#}\n");
+                        let _ = tx.send(TransferEvent::Error(format!(
+                            "transfer failed from {peer}: {e:#}"
+                        )));
                     }
                 }
             }
@@ -75,7 +123,7 @@ pub fn run_receive(opts: ReceiveOptions) -> Result<()> {
                 thread::sleep(Duration::from_millis(200));
             }
             Err(e) => {
-                eprintln!("accept error: {e}");
+                let _ = tx.send(TransferEvent::Error(format!("accept error: {e}")));
                 thread::sleep(Duration::from_millis(200));
             }
         }
@@ -83,10 +131,16 @@ pub fn run_receive(opts: ReceiveOptions) -> Result<()> {
 
     stop.store(true, Ordering::Relaxed);
     let _ = beacon_handle.join();
+    let _ = tx.send(TransferEvent::Log("receiver stopped".to_string()));
     Ok(())
 }
 
-fn handle_incoming(mut stream: TcpStream, output_dir: &Path) -> Result<PathBuf> {
+fn handle_incoming(
+    mut stream: TcpStream,
+    output_dir: &Path,
+    tx: &mpsc::Sender<TransferEvent>,
+    peer: &str,
+) -> Result<PathBuf> {
     stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
     stream
         .set_write_timeout(Some(Duration::from_secs(60)))
@@ -96,12 +150,12 @@ fn handle_incoming(mut stream: TcpStream, output_dir: &Path) -> Result<PathBuf> 
     let safe_name = sanitize_filename(&offer.filename)?;
     let dest = unique_destination(output_dir, &safe_name);
 
-    println!(
-        "  offer: {} ({}, sha256 {})",
-        safe_name,
-        format_size(offer.size),
-        &offer.sha256
-    );
+    let _ = tx.send(TransferEvent::Incoming {
+        peer: peer.to_string(),
+        filename: safe_name.clone(),
+        size: offer.size,
+    });
+    let _ = tx.send(TransferEvent::Log(format!("  sha256: {}", offer.sha256)));
 
     write_json_line(
         &mut stream,
@@ -116,7 +170,9 @@ fn handle_incoming(mut stream: TcpStream, output_dir: &Path) -> Result<PathBuf> 
 
     let mut hasher = Sha256::new();
     let mut remaining = offer.size;
+    let mut received: u64 = 0;
     let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut last_emit = std::time::Instant::now();
     while remaining > 0 {
         let to_read = std::cmp::min(remaining as usize, buf.len());
         let n = stream
@@ -134,6 +190,14 @@ fn handle_incoming(mut stream: TcpStream, output_dir: &Path) -> Result<PathBuf> 
             .context("failed to write to destination file")?;
         hasher.update(&buf[..n]);
         remaining -= n as u64;
+        received += n as u64;
+        if last_emit.elapsed() >= Duration::from_millis(200) || remaining == 0 {
+            let _ = tx.send(TransferEvent::Progress {
+                bytes: received,
+                total: offer.size,
+            });
+            last_emit = std::time::Instant::now();
+        }
     }
     file.flush().context("failed to flush destination file")?;
 
