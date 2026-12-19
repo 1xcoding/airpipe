@@ -18,18 +18,6 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
-          - name: Linux x86_64
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            ext: tar.gz
-          - name: macOS Intel
-            os: macos-13
-            target: x86_64-apple-darwin
-            ext: tar.gz
-          - name: macOS Apple Silicon
-            os: macos-latest
-            target: aarch64-apple-darwin
-            ext: tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
