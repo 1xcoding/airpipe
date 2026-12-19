@@ -1,0 +1,3 @@
+document.querySelector('.menu')?.addEventListener('click',()=>document.body.classList.toggle('nav-open'));
+document.querySelectorAll('.copy').forEach(button=>button.addEventListener('click',async()=>{const command=button.parentElement.querySelector('code').textContent;try{await navigator.clipboard.writeText(command);button.textContent='скопировано ✓';setTimeout(()=>button.textContent='копировать',1600)}catch{button.textContent='выделите команду';setTimeout(()=>button.textContent='копировать',1600)}}));
+document.querySelectorAll('nav a').forEach(link=>link.addEventListener('click',()=>document.body.classList.remove('nav-open')));
